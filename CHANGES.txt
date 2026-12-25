@@ -1,0 +1,23 @@
+Кадр by Nik: плавнее перемещение и изменение размера рамки; в настройках можно включить восстановление последней области горячей клавишей. D — выделить заново.
+
+Закройте старую программу и замените Kadr.exe. Для отката: previous/Kadr.exe. Тесты выполнены под Wine.
+
+pattern PNG 257x137 mismatches=0 max=0 MAE=0
+pattern JPG q100 257x137 mismatches=35209 max=235 MAE=44.4567
+desktop PNG 257x137 mismatches=0 max=0 MAE=0
+right +1..16 widths: 321 322 323 324 325 326 327 328 329 330 331 332 333 334 335 336
+16:9 full HD -> 1920x1080
+1:1 full HD -> 1080x1080
+4:3 full HD -> 1440x1080
+3:4 full HD -> 810x1080
+9:16 full HD -> 603x1072
+PNG 87998 bytes, JPG 13197 bytes, PDF 88561 bytes (PNG rows)
+partial refresh == complete rebuild: 2299 comparisons, 9 kinds of marks, with and without processing
+frame drag step on 2560x1440: whole picture 6.26308 ms, changed part 0.850123 ms
+word offsets=7,12
+PASS Cyrillic word selection and replacement
+PASS 32 object grips + undo; inline swatches; text recolor + undo
+PASS exact 16:9, 1:1, 4:3, 3:4, 9:16; frame button on the bar; lossless PDF
+settings window of Kadr.exe: switch present and follows the stored state, 13 captions fit, no overlaps
+hot key on a 1280x1024 screen: setting on -> 640x341 at 320,256; setting off -> empty
+PASS partial refresh == complete rebuild; arrow keys; last area: bar button, R, D, settings switch, hot key

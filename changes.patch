@@ -1,0 +1,620 @@
+diff -ru --strip-trailing-cr old/quality.cpp new/quality.cpp
+--- old/quality.cpp	2026-12-12 21:03:49.882982323 +0000
++++ new/quality.cpp	2026-12-12 21:03:49.885544974 +0000
+@@ -19,6 +19,73 @@
+  decoded.UnlockBits(&bd);}
+  stream->Release();std::cout<<label<<" "<<s.w<<"x"<<s.h<<" mismatches="<<diff<<" max="<<peak<<" MAE="<<double(sum)/(s.w*s.h*3)<<std::endl;return diff;
+ }
++#ifdef MODIFIED
++// The picture after a partial refresh must be the one a complete rebuild() gives, byte for byte.
++bool sameAsFullRebuild(){
++ GdiFlush();std::vector<BYTE> got(pixels,pixels+size_t(screenW)*screenH*4);
++ rebuild();GdiFlush();return std::memcmp(got.data(),pixels,got.size())==0;
++}
++bool holds(RECT outer,RECT inner){RECT both{};UnionRect(&both,&outer,&inner);return EqualRect(&both,&outer)!=0;}
++Mark shape(Action kind,std::vector<POINT> path,int width,COLORREF color=RGB(226,48,48)){
++ Mark m{};m.tool=kind;m.clip=box;m.style={color,width,FALSE};m.path=std::move(path);m.number=3;return m;
++}
++// One of each kind, overlapping: a mosaic over a frame and a line, a brush mosaic over an ellipse, a far neighbour.
++std::vector<Mark> sampleMarks(int ox,int oy){
++ auto at=[&](std::vector<POINT> p){for(auto& q:p){q.x+=ox;q.y+=oy;}return p;};
++ return {shape(Outline,at({{30,30},{120,90}}),4),shape(Pen,at({{20,22},{60,70},{140,60},{200,112}}),5,RGB(20,120,240)),
++  shape(Mosaic,at({{80,50},{170,120}}),6),shape(EllipseTool,at({{150,20},{240,80}}),3,RGB(30,170,60)),
++  shape(Arrow,at({{40,122},{220,30}}),4,RGB(250,200,0)),shape(Highlighter,at({{12,100},{100,105},{250,96}}),12,RGB(255,235,60)),
++  shape(StepTool,at({{200,100}}),24),shape(MosaicBrush,at({{120,12},{130,40},{180,70}}),18),shape(Outline,at({{5,5},{25,20}}),2)};
++}
++bool operator==(const POINT& a,const POINT& b){return a.x==b.x&&a.y==b.y;}
++// What can be seen of a mark: its bounds inside the area it is clipped to.
++RECT seen(const Mark& m){RECT r=markBounds(m),c=rectOf(m.clip),s{0,0,screenW,screenH},a{},b{};IntersectRect(&a,&r,&c);IntersectRect(&b,&a,&s);return b;}
++// A point where pressing the mouse picks exactly this mark with the move tool.
++bool grabPoint(size_t index,POINT& out){
++ for(int y=box.y+12;y<box.y+box.h-12;y++)for(int x=box.x+12;x<box.x+box.w-12;x++){POINT p{x,y};
++  if(!hits(marks[index],p,true)||hitCropResize(p))continue;
++  bool above=false;for(size_t n=index+1;n<marks.size();n++)above|=hits(marks[n],p,true);
++  if(!above){out=p;return true;}}
++ return false;
++}
++const POINT dragSteps[]={{3,2},{9,-7},{-15,11},{40,25},{-60,-30},{7,7},{-2,-1},{120,-90},{-200,150},{11,4}};
++// Moves every mark and resizes every resizable one, comparing with a complete rebuild.
++int dragEverything(bool everyStep){
++ int checks=0;
++ for(size_t i=0;i<marks.size();i++){
++  auto before=marks[i];tool=Region;selectedMark=selectedText=SIZE_MAX;POINT p{};TEST(grabPoint(i,p));
++  for(int cancel=0;cancel<2;cancel++){
++   rebuiltDirty={};beginDrag(p);TEST(gesture==Gesture::MoveMark&&movingIndex==i);
++   for(auto s:dragSteps){trackPoint({p.x+s.x,p.y+s.y});if(everyStep){TEST(sameAsFullRebuild());checks++;}}
++   TEST(sameAsFullRebuild());checks++;
++   auto moved=marks[i];bool changed=moved.path.front().x!=before.path.front().x||moved.path.front().y!=before.path.front().y;TEST(changed);
++   TEST(holds(rebuiltDirty,seen(before))&&holds(rebuiltDirty,seen(moved)));
++   finishDrag(!cancel);TEST(gesture==Gesture::Idle);TEST(sameAsFullRebuild());checks++;
++   if(cancel)TEST(marks[i].path.front().x==before.path.front().x&&marks[i].path.front().y==before.path.front().y);
++   else{undoMark();TEST(marks[i].path.front().x==before.path.front().x&&marks[i].path.front().y==before.path.front().y);}
++  }
++  auto kind=marks[i].tool;if(kind!=Outline&&kind!=EllipseTool&&kind!=Mosaic)continue;
++  tool=kind;selectedMark=i;selectedText=SIZE_MAX;
++  for(int mask:handleMasks)for(int cancel=0;cancel<2;cancel++){
++   auto gr=objectGrip(markBounds(marks[i]),mask);POINT g{(gr.left+gr.right)/2,(gr.top+gr.bottom)/2};TEST(gripAt(g)==mask);
++   beginDrag(g);TEST(gesture==Gesture::ResizeText&&movingIndex==i);
++   for(auto s:dragSteps){trackPoint({g.x+s.x,g.y+s.y});if(everyStep){TEST(sameAsFullRebuild());checks++;}}
++   TEST(sameAsFullRebuild());checks++;
++   finishDrag(!cancel);TEST(sameAsFullRebuild());checks++;
++   if(cancel)TEST(marks[i].path==before.path);else{TEST(!(marks[i].path==before.path));undoMark();TEST(marks[i].path==before.path);}
++  }
++ }
++ return checks;
++}
++double milliseconds(LARGE_INTEGER a,LARGE_INTEGER b){LARGE_INTEGER q{};QueryPerformanceFrequency(&q);return double(b.QuadPart-a.QuadPart)*1000/double(q.QuadPart);}
++// Keeps the user's own registry value and puts it back when the test leaves, passed or failed.
++struct Saved{
++ const wchar_t* name;DWORD type=0,size=0;BYTE data[256]{};bool had=false;
++ explicit Saved(const wchar_t* n):name(n){size=sizeof data;auto e=RegGetValueW(HKEY_CURRENT_USER,settingsKey,name,RRF_RT_ANY,&type,data,&size);
++  TEST(e==ERROR_SUCCESS||e==ERROR_FILE_NOT_FOUND);had=e==ERROR_SUCCESS;}
++ ~Saved(){if(had)RegSetKeyValueW(HKEY_CURRENT_USER,settingsKey,name,type,data,size);else RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,name);}
++};
++#endif
+ void run(){
+  screenW=269;screenH=149;box={6,3,257,137};DIB reference(screenW,screenH),captured(screenW,screenH);
+  frozenDC=captured.dc;pixels=(BYTE*)captured.raw;auto src=(BYTE*)reference.raw;
+@@ -72,12 +139,52 @@
+  auto r=markBounds(marks[0]);TEST(r.left!=45||r.top!=46||r.right!=106||r.bottom!=91);
+  undoMark();r=markBounds(marks[0]);TEST(r.left==45&&r.top==46&&r.right==106&&r.bottom==91);}
+  }
++ // Dragging a mark refreshes only the part of the picture that changed. The result must be the picture
++ // a complete rebuild gives: after every mouse step, after the whole drag, after cancel and after undo.
++ {int checks=0;
++  box={0,0,screenW,screenH};fx={};marks=sampleMarks(0,0);history.clear();redoStack.clear();rebuild();
++  // The comparison itself notices a picture that was not refreshed.
++  {auto keep=marks[0];for(auto& q:marks[0].path)q.x+=7;TEST(!sameAsFullRebuild());marks[0]=keep;rebuild();TEST(sameAsFullRebuild());}
++  checks+=dragEverything(true);checks+=dragEverything(false);
++  // The same with processing switched on and a selection smaller than the screen.
++  box={8,6,253,139};fx.bright=18;fx.contrast=-25;fx.sat=40;fx.sharp=30;marks=sampleMarks(4,3);history.clear();redoStack.clear();rebuild();
++  TEST(!cached.empty()&&std::memcmp(pixels,original.data(),original.size())!=0);
++  checks+=dragEverything(true);checks+=dragEverything(false);
++  // Without the processed copy a partial refresh falls back to a complete one.
++  {tool=Region;selectedMark=selectedText=SIZE_MAX;POINT p{};TEST(grabPoint(0,p));std::vector<BYTE>().swap(cached);rebuiltDirty={};
++   beginDrag(p);trackPoint({p.x+9,p.y+6});RECT all{0,0,screenW,screenH};TEST(EqualRect(&rebuiltDirty,&all)&&!cached.empty());TEST(sameAsFullRebuild());
++   rebuiltDirty={};trackPoint({p.x+20,p.y+1});TEST(!IsRectEmpty(&rebuiltDirty)&&!EqualRect(&rebuiltDirty,&all));TEST(sameAsFullRebuild());
++   finishDrag(false);TEST(sameAsFullRebuild());checks+=3;}
++  std::cout<<"partial refresh == complete rebuild: "<<checks<<" comparisons, 9 kinds of marks, with and without processing"<<std::endl;
++  // What one mouse step costs while a frame is dragged on a 2560x1440 screen with nine other marks on it.
++  {int keepW=screenW,keepH=screenH;HDC keepDC=frozenDC;BYTE* keepPixels=pixels;auto keepOriginal=original;double whole=0,part=0;
++   {DIB big(2560,1440);screenW=2560;screenH=1440;frozenDC=big.dc;pixels=(BYTE*)big.raw;
++    for(size_t i=0,n=size_t(screenW)*screenH;i<n;i++){auto q=pixels+i*4;q[0]=BYTE(i*7);q[1]=BYTE(i/size_t(screenW));q[2]=BYTE(i%251);q[3]=255;}
++    original.assign(pixels,pixels+size_t(screenW)*screenH*4);box={0,0,screenW,screenH};fx={};
++    marks={shape(Outline,{{400,300},{760,520}},4)};for(auto& other:sampleMarks(1500,900))marks.push_back(other);
++    const int steps=30;auto start=marks[0];
++    auto timed=[&](auto&& refresh){marks[0]=start;rebuild();GdiFlush();LARGE_INTEGER a{},b{};QueryPerformanceCounter(&a);
++     for(int i=0;i<steps;i++){RECT before=markReach(marks[0]);for(auto& q:marks[0].path){q.x+=3;q.y+=2;}refresh(before);}
++     GdiFlush();QueryPerformanceCounter(&b);return milliseconds(a,b)/steps;};
++    whole=timed([&](RECT){rebuild();});part=timed([&](RECT before){rebuildMoved(before,marks[0]);});
++    TEST(sameAsFullRebuild());marks.clear();}
++   screenW=keepW;screenH=keepH;frozenDC=keepDC;pixels=keepPixels;original=std::move(keepOriginal);
++   std::cout<<"frame drag step on 2560x1440: whole picture "<<whole<<" ms, changed part "<<part<<" ms"<<std::endl;TEST(part<whole);}
++  marks.clear();fx={};std::vector<BYTE>().swap(cached);cachedBox={};history.clear();redoStack.clear();rebuiltDirty={};
++  tool=Region;selectedMark=selectedText=SIZE_MAX;box={0,0,screenW,screenH};rebuild();
++ }
+  // The frame tool has its own button and all proportion chips are on the bar, wide or narrow.
+  marks.clear();selectedMark=selectedText=SIZE_MAX;
+  for(int wide:{1400,300})for(auto t:{Region,Outline,Arrow,TextTool}){tool=t;layoutBar(frozenDC,{0,0,wide,800});int frames=0,chips=0;
+   for(auto& b:buttons){frames+=b.action==Outline;chips+=isRatioAction(b.action);TEST(b.area.right>b.area.left&&b.area.left>=0&&b.area.right<=wide);}
+   TEST(frames==1&&chips==ratioCount);}
+  box={};layoutBar(frozenDC,{0,0,1400,800});{int chips=0;for(auto& b:buttons)chips+=isRatioAction(b.action);TEST(chips==ratioCount);}box={0,0,screenW,screenH};
++ // "Последняя область" is on the bar of an empty selection only when there is an area to return to.
++ for(int wide:{1400,300})for(bool known:{false,true})for(bool chosen:{false,true}){
++  lastAreaKnown=known;box=chosen?Box{0,0,screenW,screenH}:Box{};tool=Region;layoutBar(frozenDC,{0,0,wide,800});int last=0,chips=0,whole=0;
++  for(auto& b:buttons){last+=b.action==LastArea;chips+=isRatioAction(b.action);whole+=b.action==FullScreen;TEST(b.area.right>b.area.left&&b.area.left>=0&&b.area.right<=wide);}
++  TEST(last==int(known&&!chosen)&&chips==ratioCount&&whole==int(!chosen));}
++ lastAreaKnown=false;box={0,0,screenW,screenH};
+  marks.clear();tool=TextTool;layoutBar(frozenDC,{0,0,1400,800});int inksOnBar=0;for(auto& b:buttons)inksOnBar+=isInk(b.action);TEST(inksOnBar==5);
+  Mark m{};m.tool=TextTool;m.clip=box;m.style.width=2;m.path={{45,46},{105,90}};m.font=defaultFont();m.text=L"Подпись";marks={m};selectedText=0;
+  setInk(inks[3]);TEST(marks[0].style.color==inks[3]);undoMark();TEST(marks[0].style.color==m.style.color);
+@@ -86,10 +193,81 @@
+  startTyping(overlay,{12,12});TEST(textEdit);for(auto ch:std::wstring(L"Первое слово"))SendMessageW(textEdit,WM_CHAR,ch,0);TEST(draft.text==L"Первое слово");TextCursorMap map;
+  POINT pt{map.x(0,8),draft.path[0].y+2};selectWordAt(pt);DWORD aa=0,bb=0;SendMessageW(textEdit,EM_GETSEL,(WPARAM)&aa,(LPARAM)&bb);
+  std::cout<<"word offsets="<<aa<<","<<bb<<std::endl;TEST(aa==7&&bb==12);SendMessageW(textEdit,EM_REPLACESEL,TRUE,(LPARAM)L"дело");TEST(inputText()==L"Первое дело");
+- finishTyping(overlay,true);DestroyWindow(overlay);overlay=nullptr;
++ finishTyping(overlay,true);
++ // The remembered area survives the registry, on a virtual screen whose origin is not 0,0.
++ {Saved keepArea(L"LastArea"),keepFlag(L"HotkeyLastArea");int ox=originX,oy=originY;originX=-40;originY=25;Box area{31,17,120,64},got{};
++  box=area;rememberArea();TEST(lastArea(got)&&got==area);
++  box={};anchor={};cropEnd={};TEST(restoreArea());TEST(box==area&&anchor.x==31&&anchor.y==17&&cropEnd.x==151&&cropEnd.y==81);
++  TEST(monitorPoint.x==originX+91&&monitorPoint.y==originY+49);
++  // "Выделить заново" (D) drops the selection and keeps the marks; "Последняя область" (R) brings it back.
++  size_t count=marks.size();TEST(count>0);selectedMark=0;command(overlay,NewArea);TEST(!box.w&&!box.h&&selectedMark==SIZE_MAX&&marks.size()==count);
++  command(overlay,NewArea);TEST(!box.w);command(overlay,LastArea);TEST(box==area);
++  SendMessageW(overlay,WM_KEYDOWN,'D',0);TEST(!box.w);SendMessageW(overlay,WM_KEYDOWN,'R',0);TEST(box==area&&marks.size()==count);
++  // Arrow keys move the selection and Ctrl+arrows resize it. Without processing the picture does not depend on the
++  // selection and is left alone; with processing it is redone. Either way it is the picture a complete rebuild gives.
++  {auto keepMarks=marks;auto keepFx=fx;auto keepTool=tool;auto keepRatio=prefs.ratio;BYTE keys[256]{},held[256]{};TEST(GetKeyboardState(keys));
++   tool=Region;selectedMark=selectedText=SIZE_MAX;prefs.ratio=0;box={0,0,screenW,screenH};marks=sampleMarks(0,0);
++   for(int pass=0;pass<2;pass++){
++    fx={};if(pass){fx.bright=18;fx.contrast=-25;}box=area;rebuild();GdiFlush();
++    std::memcpy(held,keys,sizeof(held));held[VK_CONTROL]&=0x7f;held[VK_SHIFT]&=0x7f;TEST(SetKeyboardState(held));
++    std::vector<BYTE> was(pixels,pixels+size_t(screenW)*screenH*4);
++    SendMessageW(overlay,WM_KEYDOWN,VK_RIGHT,0);TEST(box==(Box{area.x+1,area.y,area.w,area.h}));TEST(sameAsFullRebuild());
++    SendMessageW(overlay,WM_KEYDOWN,VK_DOWN,0);TEST(box==(Box{area.x+1,area.y+1,area.w,area.h}));TEST(sameAsFullRebuild());
++    held[VK_CONTROL]|=0x80;TEST(SetKeyboardState(held));
++    SendMessageW(overlay,WM_KEYDOWN,VK_RIGHT,0);TEST(box==(Box{area.x+1,area.y+1,area.w+1,area.h}));TEST(sameAsFullRebuild());
++    SendMessageW(overlay,WM_KEYDOWN,VK_UP,0);TEST(box==(Box{area.x+1,area.y+1,area.w+1,area.h-1}));TEST(sameAsFullRebuild());
++    GdiFlush();TEST((std::memcmp(was.data(),pixels,was.size())!=0)==(pass==1));
++   }
++   TEST(SetKeyboardState(keys));marks=keepMarks;fx=keepFx;tool=keepTool;prefs.ratio=keepRatio;box=area;rebuild();}
++  // An area that no longer fits on the screens is not offered and changes nothing.
++  box={200,100,120,64};rememberArea();TEST(!lastArea(got));box={5,5,10,10};TEST(!restoreArea()&&box==(Box{5,5,10,10}));
++  command(overlay,LastArea);TEST(box==(Box{5,5,10,10}));originX=ox;originY=oy;
++  // The switch in the settings is off until it is turned on, and is remembered.
++  RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,L"HotkeyLastArea");TEST(!loadHotkeyLastArea());
++  TEST(saveHotkeyLastArea(true)==ERROR_SUCCESS&&loadHotkeyLastArea());TEST(saveHotkeyLastArea(false)==ERROR_SUCCESS&&!loadHotkeyLastArea());
++  box={0,0,screenW,screenH};}
++ DestroyWindow(overlay);overlay=nullptr;
+  std::cout<<"PASS Cyrillic word selection and replacement"<<std::endl;
+  std::cout<<"PASS 32 object grips + undo; inline swatches; text recolor + undo"<<std::endl;
+  std::cout<<"PASS exact 16:9, 1:1, 4:3, 3:4, 9:16; frame button on the bar; lossless PDF"<<std::endl;
++ // The settings window of the Kadr.exe that lies beside this test: the new switch is in it, shows the
++ // stored state, every caption fits its control and no control overlaps another or leaves the window.
++ {wchar_t self[MAX_PATH]{};GetModuleFileNameW(nullptr,self,MAX_PATH);std::wstring exe(self);exe.resize(exe.find_last_of(L"\\/")+1);exe+=L"Kadr.exe";
++  HMODULE program=LoadLibraryExW(exe.c_str(),nullptr,LOAD_LIBRARY_AS_DATAFILE|LOAD_LIBRARY_AS_IMAGE_RESOURCE);TEST(program);
++  INITCOMMONCONTROLSEX cc{sizeof(cc),ICC_HOTKEY_CLASS|ICC_STANDARD_CLASSES|ICC_BAR_CLASSES};InitCommonControlsEx(&cc);bool keepFlag=hotkeyLastArea;int texts=0;
++  for(bool on:{true,false}){hotkeyLastArea=on;texts=0;HWND d=CreateDialogParamW(program,MAKEINTRESOURCEW(2),nullptr,settingsProc,0);TEST(d);
++   TEST(GetDlgItem(d,109)&&GetDlgItem(d,107)&&GetDlgItem(d,101)&&GetDlgItem(d,IDOK)&&GetDlgItem(d,IDCANCEL));
++   TEST((IsDlgButtonChecked(d,109)==BST_CHECKED)==on);
++   RECT client{};GetClientRect(d,&client);HDC dc=GetDC(d);auto old=SelectObject(dc,(HFONT)SendMessageW(d,WM_GETFONT,0,0));std::vector<RECT> placed;
++   for(HWND c=GetWindow(d,GW_CHILD);c;c=GetWindow(c,GW_HWNDNEXT)){wchar_t kind[32]{},text[160]{};GetClassNameW(c,kind,32);GetWindowTextW(c,text,160);
++    RECT r{};GetWindowRect(c,&r);MapWindowPoints(nullptr,d,(POINT*)&r,2);TEST(r.left>=0&&r.top>=0&&r.right<=client.right&&r.bottom<=client.bottom);
++    for(auto& other:placed){RECT common{};TEST(!IntersectRect(&common,&other,&r));}placed.push_back(r);
++    bool label=!lstrcmpiW(kind,L"Static"),button=!lstrcmpiW(kind,L"Button");if(!(label||button)||!text[0])continue;
++    SIZE size{};GetTextExtentPoint32W(dc,text,lstrlenW(text),&size);bool tick=button&&(GetWindowLongW(c,GWL_STYLE)&BS_TYPEMASK)==BS_AUTOCHECKBOX;
++    int room=r.right-r.left-(tick?GetSystemMetrics(SM_CXMENUCHECK)+6:button?8:0);
++    if(size.cx>room||size.cy>r.bottom-r.top)std::cerr<<"caption of control "<<GetDlgCtrlID(c)<<" needs "<<size.cx<<"x"<<size.cy<<", has "<<room<<"x"<<r.bottom-r.top<<std::endl;
++    TEST(size.cx<=room&&size.cy<=r.bottom-r.top);texts++;}
++   SelectObject(dc,old);ReleaseDC(d,dc);TEST(texts==13);DestroyWindow(d);dialog=nullptr;}
++  hotkeyLastArea=keepFlag;FreeLibrary(program);
++  std::cout<<"settings window of Kadr.exe: switch present and follows the stored state, "<<texts<<" captions fit, no overlaps"<<std::endl;}
++ // The whole path of the bound hot key, on the real screen: with the setting on the capture opens on the
++ // remembered area, with it off it opens empty. The capture window appears for a moment several times.
++ {Saved keepArea(L"LastArea");bool keepFlag=hotkeyLastArea;frozenDC=nullptr;pixels=nullptr;
++  WNDCLASSW k{};k.style=CS_DBLCLKS;k.lpfnWndProc=overlayProc;k.hInstance=instance;k.lpszClassName=L"Kadr.Selection";k.hCursor=LoadCursorW(nullptr,IDC_CROSS);TEST(RegisterClassW(&k));
++  RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,L"LastArea");
++  hotkeyLastArea=true;hostProc(nullptr,WM_HOTKEY,1,0);TEST(overlay&&!box.w&&!box.h&&!lastAreaKnown);   // nothing remembered yet: empty
++  Box area{screenW/4,screenH/4,screenW/2,screenH/3};box=area;rememberArea();endCapture();TEST(!overlay&&!pixels);
++  hotkeyLastArea=false;hostProc(nullptr,WM_HOTKEY,1,0);TEST(overlay&&!box.w&&!box.h&&lastAreaKnown);
++  layoutBar(frozenDC,{0,0,screenW,screenH});{int last=0;for(auto& b:buttons)last+=b.action==LastArea;TEST(last==1);}
++  UpdateWindow(overlay);endCapture();
++  hotkeyLastArea=true;hostProc(nullptr,WM_HOTKEY,1,0);TEST(overlay&&box==area&&lastAreaKnown);UpdateWindow(overlay);
++  SendMessageW(overlay,WM_KEYDOWN,'D',0);TEST(!box.w&&!box.h);UpdateWindow(overlay);
++  SendMessageW(overlay,WM_KEYDOWN,'R',0);TEST(box==area);UpdateWindow(overlay);endCapture();
++  hostProc(nullptr,captureMsg,0,0);TEST(overlay&&!box.w&&!box.h);endCapture();   // the tray command still starts empty
++  hostProc(nullptr,WM_APP+4,0,0);TEST(overlay&&box==area);endCapture();          // the tray "repeat" command, as before
++  std::cout<<"hot key on a "<<screenW<<"x"<<screenH<<" screen: setting on -> "<<area.w<<"x"<<area.h<<" at "<<area.x<<","<<area.y<<"; setting off -> empty"<<std::endl;
++  hotkeyLastArea=keepFlag;}
++ std::cout<<"PASS partial refresh == complete rebuild; arrow keys; last area: bar button, R, D, settings switch, hot key"<<std::endl;
+ #endif
+  frozenDC=nullptr;pixels=nullptr;
+ }
+diff -ru --strip-trailing-cr old/source/README.txt new/source/README.txt
+--- old/source/README.txt	2026-12-12 21:03:49.881371643 +0000
++++ new/source/README.txt	2026-12-12 21:03:49.884132184 +0000
+@@ -23,7 +23,9 @@
+ Shift+стрелки — на 10 px, Ctrl+стрелки меняют размер).
+ Потяните за любую пометку, чтобы выбрать и передвинуть её: выбранную пометку
+ можно сдвигать стрелками и удалять клавишей Delete (Esc снимает выделение).
+-За границами выделения можно начать новую область. Alt + перетаскивание
++За границами выделения можно начать новую область. Клавиша D или «Ещё → Выделить заново»
++снимает выделение целиком — это нужно, когда оно занимает весь экран и снаружи нет места.
++Alt + перетаскивание
+ внутри области передвигает саму область даже поверх пометки.
+ При переносе области пометки остаются привязанными к местам на снимке.
+ 
+@@ -43,7 +45,8 @@
+ После выделения появляется одна панель. Кнопка «Рамка» на ней сразу включает обводку
+ прямоугольником; повторное нажатие возвращает «Переместить». «Разметка» открывает остальные инструменты, цвет
+ и толщину. «Обработка» (E) открывает настройки изображения. В меню «Ещё»
+-доступны отмена и повтор, весь экран, пипетка цвета (K),
++доступны отмена и повтор, весь экран, «Последняя область» (R), «Выделить заново» (D),
++пипетка цвета (K),
+ «Сохранить как…» (Ctrl+Shift+S), быстрый JPG и выход. «Сохранить» (Ctrl+S)
+ использует папку и формат из настроек, «В буфер» (Ctrl+C) копирует снимок.
+ Enter выполняет действие из настроек. При успехе внизу экрана появляется
+@@ -55,6 +58,10 @@
+ В настройках можно назначить клавишу, выбрать пропорции, действие, формат
+ и папку. Для сохранения файлов выберите «Сохранить в папку». Начальная
+ папка — «Изображения\Кадр». Нажмите «Сохранить», чтобы запомнить выбор.
++Флажок «Горячая клавиша сразу выделяет последнюю область» (по умолчанию выключен):
++при нажатии горячей клавиши снимок открывается уже с той областью, которую вы
++копировали или сохраняли в прошлый раз. Команда «Сделать снимок» в меню значка и
++средний щелчок по значку по-прежнему начинают с пустого выделения.
+ Занятая клавиша вызывает сообщение — можно сразу назначить другую.
+ Правый щелчок по значку открывает команды снимка, настроек и выхода.
+ 
+@@ -96,9 +103,13 @@
+ В поле «Пресет» можно выбрать сохранённое имя или ввести новое.
+ «Сохранить пресет» записывает параметры, «Удалить» убирает выбранный пресет. «Использовать для новых снимков» + «Применить» назначает стартовый пресет. Для сброса назначьте
+ «Без обработки». Без флажка применение меняет только текущий кадр.
+-После копирования или сохранения область запоминается. R в редакторе или
++После копирования или сохранения область запоминается. R в редакторе, кнопка
++«Последняя область» на панели до выделения, пункт «Ещё → Последняя область» или
+ «Повторить последнюю область» в меню трея используют её на свежем снимке.
+-Если область теперь вне рабочего стола, выберите её заново.
++С флажком «Горячая клавиша сразу выделяет последнюю область» в настройках то же
++делает сама горячая клавиша. Другая область: потяните мышью вне выделения или нажмите D.
++Если область теперь вне рабочего стола (или ещё ни разу не запоминалась), снимок
++открывается с пустым выделением — выберите область заново.
+ 
+ В режиме «Текст» надпись рисуется прямо на фоне снимка и до, и после Enter.
+ Щелчок по свободному месту при вводе завершает одну подпись и начинает следующую.
+@@ -113,6 +124,10 @@
+ а не весь экран, поэтому рамка и лупа следуют за курсором без задержки даже на 4K и
+ нескольких мониторах. При нажатии кнопки пропорции область вписывается по центру
+ в уже выделенный прямоугольник.
++При перемещении и изменении размера готовой рамки, эллипса, стрелки, мозаики и других
++пометок (кроме текста, он и раньше рисовался отдельно) пересобирается только участок
++снимка вокруг старого и нового положения пометки, а не весь экран. Во время любого
++перетаскивания кадр выводится сразу, не дожидаясь паузы в движении мыши.
+ 
+ Качество: PNG при 100% и «Без обработки» сохраняет исходные RGB-пиксели; PDF и буфер обмена — тоже.
+ Формат по умолчанию — PNG. Если в настройках прежней версии был выбран JPG, при первом запуске этой
+diff -ru --strip-trailing-cr old/source/app.rc new/source/app.rc
+--- old/source/app.rc	2026-12-12 21:03:49.880571112 +0000
++++ new/source/app.rc	2026-12-12 21:03:49.884033134 +0000
+@@ -3,7 +3,7 @@
+ 1 24 "Kadr.manifest"
+ 1 ICON "frame.ico"
+ 3 CURSOR "cross.cur"
+-2 DIALOGEX 0,0,290,232
++2 DIALOGEX 0,0,290,260
+ STYLE DS_SETFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+ CAPTION "Кадр by Nik — настройки"
+ FONT 9,"Segoe UI"
+@@ -23,8 +23,10 @@
+  EDITTEXT 108,120,141,159,15,ES_AUTOHSCROLL
+  LTEXT "Пустое поле — дата и время",-1,120,159,159,12
+  AUTOCHECKBOX "Запускать при входе в Windows",107,10,178,268,16
+- DEFPUSHBUTTON "Сохранить",IDOK,132,206,72,18
+- PUSHBUTTON "Отмена",IDCANCEL,210,206,69,18
++ AUTOCHECKBOX "Горячая клавиша сразу выделяет последнюю область",109,10,196,268,16
++ LTEXT "Другая область: потяните мышью вне выделения или нажмите D",-1,22,213,257,10
++ DEFPUSHBUTTON "Сохранить",IDOK,132,234,72,18
++ PUSHBUTTON "Отмена",IDCANCEL,210,234,69,18
+ END
+ 1 VERSIONINFO
+ FILEVERSION 1,0,0,0
+diff -ru --strip-trailing-cr old/source/editor.inl new/source/editor.inl
+--- old/source/editor.inl	2026-12-12 21:03:49.881972123 +0000
++++ new/source/editor.inl	2026-12-12 21:03:49.884711954 +0000
+@@ -68,7 +68,7 @@
+     auto dst=static_cast<DWORD*>(raw);auto src=reinterpret_cast<DWORD*>(pixels);
+     for(size_t i=0;i<size_t(screenW)*screenH;i++)dst[i]=(src[i]>>1)&0x007f7f7f;
+     GetCursorPos(&monitorPoint);tool=Region;gesture=Gesture::Idle;
+-    hoverValid=false;paintedBox={};paintedBadge={};paintedLoupe={};paintedMark={};return true;
++    hoverValid=false;paintedBox={};paintedBadge={};paintedLoupe={};paintedMark={};rebuiltDirty={};return true;
+ }
+ void endCapture(){
+     dragging=false;gesture=Gesture::Idle;HWND w=overlay;overlay=nullptr;
+@@ -126,7 +126,7 @@
+         }
+         if(tool!=TextTool)add(EffectsTool,L"Обработка");
+         add(MoreMenu,L"Ещё");add(Save,std::wstring(L"Сохранить ")+formats[prefs.format]);add(Copy,L"В буфер");
+-    }else{add(FullScreen,L"Весь экран");addRatios();add(Cancel,L"Закрыть");}
++    }else{add(FullScreen,L"Весь экран");if(lastAreaKnown)add(LastArea,L"Последняя область");addRatios();add(Cancel,L"Закрыть");}
+     int pad=scale(4),gap=scale(2),margin=scale(8),h=scale(32),x=0,y=0,width=0;
+     int avail=std::max<int>(1,mon.right-mon.left-2*(margin+pad));
+     for(size_t i=0;i<buttons.size();++i){
+@@ -207,6 +207,8 @@
+     case Undo:line(2,8,7,3);line(2,8,7,12);g.DrawBezier(&p,3,8,10,6,16,7,16,15);break;
+     case Redo:line(16,8,11,3);line(16,8,11,12);g.DrawBezier(&p,15,8,8,6,2,7,2,15);break;
+     case Cancel:line(3,3,15,15);line(15,3,3,15);break;
++    case LastArea:g.DrawRectangle(&p,2,3,14,12);line(9,6,9,9);line(9,9,12,11);break;
++    case NewArea:break;
+     }
+ }
+ size_t resizableIndex(){
+@@ -457,6 +459,7 @@
+     RECT mon=activeMonitor();
+     int m=std::max(scale(10),styles[Region].width+std::max(3,scale(3))+scale(4));
+     addDirty(rgn,paintedLoupe);
++    addDirty(rgn,rebuiltDirty);rebuiltDirty={};
+     if(loupeVisible(hoverPt))addDirty(rgn,paddedRect(loupeCard(hoverPt,mon),3));
+     if(barChanged&&!buttons.empty())addDirty(rgn,barBounds);
+     if(dragging){
+@@ -480,6 +483,15 @@
+     }
+     InvalidateRgn(w,rgn,FALSE);DeleteObject(rgn);
+ }
++// WM_PAINT has the lowest priority: while the mouse keeps moving it can wait for a long time and a
++// drag then refreshes in jumps. During a drag the window is painted at once, at most every 6 ms.
++void paintSoon(HWND w){
++    static LARGE_INTEGER frequency{},last{};
++    if(!frequency.QuadPart)QueryPerformanceFrequency(&frequency);
++    LARGE_INTEGER now{};QueryPerformanceCounter(&now);
++    if(last.QuadPart&&now.QuadPart>=last.QuadPart&&(now.QuadPart-last.QuadPart)*1000<frequency.QuadPart*6)return;
++    last=now;UpdateWindow(w);
++}
+ void applyRatio(int i){
+     prefs.ratio=i;
+     if(box.w&&box.h){
+@@ -534,6 +546,8 @@
+         add(Undo,L"Отменить изменение\tCtrl+Z",history.empty()?MF_GRAYED:0);
+         add(Redo,L"Вернуть изменение\tCtrl+Y",redoStack.empty()?MF_GRAYED:0);
+         add(FullScreen,L"Выделить весь экран\tF");
++        add(LastArea,L"Последняя область\tR",lastAreaKnown?0:MF_GRAYED);
++        add(NewArea,L"Выделить заново\tD",box.w&&box.h?0:MF_GRAYED);
+         add(PickColor,L"Скопировать цвет пикселя\tK");
+         AppendMenuW(m,MF_SEPARATOR,0,nullptr);
+         add(SaveAs,L"Сохранить как…\tCtrl+Shift+S");
+@@ -559,6 +573,12 @@
+     }
+     if(action==Cancel){endCapture();return;}
+     if(action==FullScreen){selectFullMonitor();InvalidateRect(w,nullptr,FALSE);return;}
++    if(action==LastArea){if(restoreArea())InvalidateRect(w,nullptr,FALSE);return;}
++    if(action==NewArea){
++        // Drops the selection so that a new one can be drawn anywhere, even where the old one was.
++        if(!dragging&&box.w&&box.h){box={};selectedMark=SIZE_MAX;selectedText=SIZE_MAX;rebuild();InvalidateRect(w,nullptr,FALSE);}
++        return;
++    }
+     if(action==PickColor){
+         POINT pt{};GetCursorPos(&pt);ScreenToClient(w,&pt);
+         pt.x=std::clamp<LONG>(pt.x,0,std::max(0,screenW-1));pt.y=std::clamp<LONG>(pt.y,0,std::max(0,screenH-1));
+@@ -709,6 +729,10 @@
+     int c=box.y-r.top,d=box.y+box.h-r.bottom;
+     return {std::clamp(dx,std::min({0,a,b}),std::max({0,a,b})),std::clamp(dy,std::min({0,c,d}),std::max({0,c,d}))};
+ }
++// A mark was changed in place: refresh the frozen image where it was and where it is now.
++void rebuildMoved(RECT before,const Mark& m){
++    RECT after=markReach(m),both{};UnionRect(&both,&before,&after);rebuildArea(both);
++}
+ void trackPoint(POINT pt){
+     int dx=pt.x-dragStart.x,dy=pt.y-dragStart.y;
+     bool shift=(GetKeyState(VK_SHIFT)&0x8000)!=0;
+@@ -736,14 +760,16 @@
+         if(objectMask&4)t=std::min(bb-1,std::max(box.y,t+dy));
+         if(objectMask&8)bb=std::max(t+1,std::min(box.y+box.h,bb+dy));
+         if(m.path.front().x==l&&m.path.front().y==t&&m.path.back().x==rr-1&&m.path.back().y==bb-1)return;
++        RECT before=markReach(m);
+         m.path={{l,t},{rr-1,bb-1}};m.clip=box;
+-        if(m.tool!=TextTool)rebuild();
++        if(m.tool!=TextTool)rebuildMoved(before,m);
+     }else if(gesture==Gesture::MoveMark){
+         auto [cdx,cdy]=clampMarkDelta(markBounds(moveOriginal),dx,dy);
+         auto& m=marks[movingIndex];if(m.path.front().x==moveOriginal.path.front().x+cdx&&m.path.front().y==moveOriginal.path.front().y+cdy)return;
++        RECT before=markReach(m);
+         m=moveOriginal;m.clip.x+=cdx;m.clip.y+=cdy;
+         for(auto& p:m.path){p.x+=cdx;p.y+=cdy;}
+-        if(m.tool!=TextTool)rebuild();
++        if(m.tool!=TextTool)rebuildMoved(before,m);
+     }else if(gesture==Gesture::Select){
+         cropEnd=pt;box=selection(anchor.x,anchor.y,pt.x,pt.y,screenW,screenH,ratioMode);
+     }else if(gesture==Gesture::Draw){
+@@ -767,7 +793,7 @@
+         if(accept){
+             auto a=marks[movingIndex].path.back(),b=moveOriginal.path.back();
+             if(a.x!=b.x||a.y!=b.y||marks[movingIndex].path.front().x!=moveOriginal.path.front().x||marks[movingIndex].path.front().y!=moveOriginal.path.front().y)pushChange(Op::Modify,movingIndex,moveOriginal,marks[movingIndex]);
+-        }else marks[movingIndex]=moveOriginal;
++        }else{marks[movingIndex]=moveOriginal;if(marks[movingIndex].tool!=TextTool)rebuild();}
+     }else if(gesture==Gesture::MoveMark){
+         auto p=marks[movingIndex].path.front(),q=moveOriginal.path.front();
+         if(accept&&(p.x!=q.x||p.y!=q.y))pushChange(Op::Modify,movingIndex,std::move(moveOriginal),marks[movingIndex]);
+@@ -846,7 +872,8 @@
+                 int mask=(dx!=0?2:0)|(dy!=0?8:0);
+                 box=resizeBox(box,mask,dx,dy,screenW,screenH,int(prefs.ratio));
+                 anchor={box.x,box.y};cropEnd={box.x+box.w,box.y+box.h};
+-                rebuild();InvalidateRect(w,nullptr,FALSE);
++                if(!fx.neutral())rebuild();
++                InvalidateRect(w,nullptr,FALSE);
+             }
+             return 0;
+         }
+@@ -855,12 +882,14 @@
+             box.x=std::clamp<int>(box.x+(int(wp==VK_RIGHT)-int(wp==VK_LEFT))*step,0,screenW-box.w);
+             box.y=std::clamp<int>(box.y+(int(wp==VK_DOWN)-int(wp==VK_UP))*step,0,screenH-box.h);
+             anchor={box.x,box.y};cropEnd={box.x+box.w,box.y+box.h};
+-            rebuild();InvalidateRect(w,nullptr,FALSE);return 0;
++            if(!fx.neutral())rebuild();
++            InvalidateRect(w,nullptr,FALSE);return 0;
+         }
+         if(wp>='1'&&wp<WPARAM('1'+ratioCount)){applyRatio(int(wp-'1'));rebuild();InvalidateRect(w,nullptr,FALSE);}
+         else if(wp=='F')command(w,FullScreen);
+         else if(wp=='K')command(w,PickColor);
+         else if(wp=='R'){restoreArea();InvalidateRect(w,nullptr,FALSE);}
++        else if(wp=='D')command(w,NewArea);
+         else if(wp==VK_RETURN)command(w,prefs.destination?Save:Copy);
+         else if(wp==VK_OEM_4&&box.w){adjustToolWidth(-1);InvalidateRect(w,nullptr,FALSE);}
+         else if(wp==VK_OEM_6&&box.w){adjustToolWidth(1);InvalidateRect(w,nullptr,FALSE);}
+@@ -916,7 +945,7 @@
+         if(hoverValid&&pt.x==hoverPt.x&&pt.y==hoverPt.y&&!dragSelecting)return 0;
+         hoverPt=pt;hoverValid=true;
+         if(dragSelecting&&textEdit){positionCaret(pt,true);return 0;}
+-        if(dragging){trackPoint(pt);invalidateMove(w,false);}
++        if(dragging){trackPoint(pt);invalidateMove(w,false);paintSoon(w);}
+         else{
+             int now=-1;for(auto& b:buttons)if(PtInRect(&b.area,pt))now=int(b.action);
+             bool changed=now!=hoveredAction;hoveredAction=now;
+diff -ru --strip-trailing-cr old/source/main.cpp new/source/main.cpp
+--- old/source/main.cpp	2026-12-12 21:03:49.881256233 +0000
++++ new/source/main.cpp	2026-12-12 21:03:49.884079424 +0000
+@@ -66,6 +66,16 @@
+     s.resize(n); return s;
+ }
+ LONG savePrefs(const Settings& s){return RegSetKeyValueW(HKEY_CURRENT_USER,settingsKey,L"SettingsV2",REG_BINARY,&s,sizeof(s));}
++// "The hotkey opens with the last area already selected". Kept as its own registry value, because
++// Settings is stored as one binary block whose size must stay the same for older saved settings.
++bool hotkeyLastArea=false;
++bool loadHotkeyLastArea(){
++    DWORD on=0,size=sizeof(on);
++    return RegGetValueW(HKEY_CURRENT_USER,settingsKey,L"HotkeyLastArea",RRF_RT_REG_DWORD,nullptr,&on,&size)==ERROR_SUCCESS&&on;
++}
++LONG saveHotkeyLastArea(bool enabled){
++    DWORD on=enabled;return RegSetKeyValueW(HKEY_CURRENT_USER,settingsKey,L"HotkeyLastArea",REG_DWORD,&on,sizeof(on));
++}
+ bool validBaseName(const std::wstring& name){
+     if(name.empty())return true;
+     if(name.back()==L'.'||name.back()==L' '||name.find_first_of(L"<>:\"/\\|?*")!=std::wstring::npos)return false;
+@@ -142,7 +152,8 @@
+         const wchar_t* targets[]={L"Копировать в буфер",L"Сохранить в папку"};
+         fillCombo(d,103,targets,prefs.destination);fillCombo(d,104,formats,prefs.format);
+         SendDlgItemMessageW(d,108,EM_SETLIMITTEXT,224,0);SetDlgItemTextW(d,108,prefs.baseName);
+-        SetDlgItemTextW(d,106,prefs.folder);CheckDlgButton(d,107,autoStart()?BST_CHECKED:BST_UNCHECKED);return TRUE;
++        SetDlgItemTextW(d,106,prefs.folder);CheckDlgButton(d,107,autoStart()?BST_CHECKED:BST_UNCHECKED);
++        CheckDlgButton(d,109,hotkeyLastArea?BST_CHECKED:BST_UNCHECKED);return TRUE;
+     }
+     if(msg==WM_CLOSE||(msg==WM_COMMAND&&LOWORD(wp)==IDCANCEL)){EndDialog(d,0);return TRUE;}
+     if(msg!=WM_COMMAND)return FALSE;
+@@ -168,7 +179,14 @@
+     }
+     if(err!=ERROR_SUCCESS){if(changeKey)UnregisterHotKey(host,newId);systemError(L"Ошибка сохранения настроек",err);return TRUE;}
+     if(changeKey){if(registered)UnregisterHotKey(host,hotId);hotId=newId;registered=true;}
+-    prefs=s;EndDialog(d,1);return TRUE;
++    prefs=s;
++    bool nextLastArea=IsDlgButtonChecked(d,109)==BST_CHECKED;
++    if(nextLastArea!=hotkeyLastArea){
++        // Applies at once; if the registry refuses the value, it only lasts until the program is closed.
++        hotkeyLastArea=nextLastArea;err=saveHotkeyLastArea(nextLastArea);
++        if(err!=ERROR_SUCCESS)systemError(L"Не удалось запомнить настройку последней области",err);
++    }
++    EndDialog(d,1);return TRUE;
+ }
+ void releaseFrame(){
+     if(frozenDC&&previousBitmap)SelectObject(frozenDC,previousBitmap);
+@@ -346,7 +364,9 @@
+     auto* rawPx=reinterpret_cast<DWORD*>(pixels);
+     for(size_t i=0,total=size_t(screenW)*screenH;i<total;++i)rawPx[i]|=0xFF000000u;
+     if(!prepareEditor()){releaseFrame();alert(L"Недостаточно памяти для редактора.");return;}
+-    box={};dragging=false;loadDefault();if(repeat)restoreArea();
++    box={};dragging=false;loadDefault();
++    {Box last{};lastAreaKnown=lastArea(last);}
++    if(repeat)restoreArea();
+     overlay=CreateWindowExW(WS_EX_TOPMOST|WS_EX_TOOLWINDOW,L"Kadr.Selection",title,WS_POPUP|WS_CLIPCHILDREN,
+         originX,originY,screenW,screenH,nullptr,nullptr,instance,nullptr);
+     if(!overlay){clearEditor();releaseFrame();alert(L"Не удалось открыть выделение.");return;}
+@@ -363,7 +383,8 @@
+     if(explorerRestart&&msg==explorerRestart){addTray();return 0;}
+     switch(msg){
+     case WM_TIMER:if(wp==1)addTray();else if(wp==2)dismissNotice();return 0;
+-    case WM_HOTKEY:case captureMsg:startCapture();return 0;
++    case WM_HOTKEY:startCapture(hotkeyLastArea);return 0;
++    case captureMsg:startCapture();return 0;
+     case WM_APP+4:startCapture(true);return 0;
+     case settingsMsg:
+         if(dialog){SetForegroundWindow(dialog);return 0;}
+@@ -407,7 +428,7 @@
+     host=CreateWindowW(L"Kadr.Tray",title,WS_POPUP,0,0,0,0,nullptr,nullptr,h,nullptr);
+     if(!host){systemError(L"Не удалось запустить приложение",GetLastError());return 1;}
+     explorerRestart=RegisterWindowMessageW(L"TaskbarCreated");addTray();
+-    bool first=!loadPrefs();loadStyles();
++    bool first=!loadPrefs();loadStyles();hotkeyLastArea=loadHotkeyLastArea();
+     // One-time step for settings saved by earlier builds: the default format becomes lossless PNG.
+     // JPG stays available; choosing it in the settings afterwards is kept.
+     DWORD lossless=0,flagSize=sizeof(lossless);
+diff -ru --strip-trailing-cr old/source/marks.inl new/source/marks.inl
+--- old/source/marks.inl	2026-12-12 21:03:49.881547923 +0000
++++ new/source/marks.inl	2026-12-12 21:03:49.884188074 +0000
+@@ -3,7 +3,8 @@
+     TextTool, EffectsTool, StyleColor, Width, Undo, Redo, Ratio, FullScreen, PickColor,
+     Copy, Save, SaveAs, SaveJpg, Cancel, ToolMenu, MoreMenu,
+     TextFont, TextColor, TextSize, TextBold, TextBg,
+-    RatioFree, Ratio169, Ratio11, Ratio43, Ratio34, Ratio916, Ink0, Ink1, Ink2, Ink3, Ink4, SavePng
++    RatioFree, Ratio169, Ratio11, Ratio43, Ratio34, Ratio916, Ink0, Ink1, Ink2, Ink3, Ink4, SavePng,
++    LastArea, NewArea
+ };
+ // Region being repainted right now (null outside WM_PAINT). GDI+ draws are clipped to it so that
+ // anti-aliased edges are never composited twice onto pixels that were not refreshed.
+@@ -269,6 +270,51 @@
+     }
+     for(const auto& m:marks)drawMark(frozenDC,m);
+ }
++// Part of the frozen image a mark can read or change: its bounds with room for round caps, arrow
++// heads, step rings and mosaic tiles, limited to the area the mark is clipped to.
++RECT markReach(const Mark& m){
++    if(m.path.empty()||m.tool==TextTool)return {};
++    RECT r=markBounds(m),clip=rectOf(m.clip),reach{};
++    int pad=4*m.style.width+24;InflateRect(&r,pad,pad);
++    return IntersectRect(&reach,&r,&clip)?reach:RECT{};
++}
++// Areas refreshed by rebuildArea() that the window has not been asked to repaint yet.
++RECT rebuiltDirty{};
++// Gives the same pixels as rebuild(), but only inside one rectangle. Moving or resizing a mark calls
++// this on every mouse move, so it must not copy the whole screen and redraw every mark each time.
++void rebuildArea(RECT area){
++    RECT screen{0,0,screenW,screenH},d{};
++    if(!pixels||original.empty()||!IntersectRect(&d,&area,&screen))return;
++    // A mosaic averages whatever lies beneath it, so each mosaic that meets the area is redone whole.
++    for(bool grown=true;grown;){
++        grown=false;
++        for(const auto& m:marks)if(isMosaic(m.tool)){
++            RECT reach=markReach(m),onScreen{},common{},both{};
++            if(!IntersectRect(&onScreen,&reach,&screen)||!IntersectRect(&common,&onScreen,&d))continue;
++            UnionRect(&both,&d,&onScreen);
++            if(!EqualRect(&both,&d)){d=both;grown=true;}
++        }
++    }
++    int bx=std::clamp(box.x,0,screenW),by=std::clamp(box.y,0,screenH);
++    int bw=std::clamp(box.w,0,screenW-bx),bh=std::clamp(box.h,0,screenH-by);
++    Box safeBox{bx,by,bw,bh};RECT styled{bx,by,bx+bw,by+bh},fxPart{};
++    bool effects=bw&&bh&&!fx.neutral()&&IntersectRect(&fxPart,&styled,&d);
++    if(effects&&(!(cachedBox==safeBox)||!(cachedFx==fx)||cached.size()!=size_t(bw)*bh*4)){
++        rebuild();rebuiltDirty=screen;return;
++    }
++    GdiFlush();
++    for(int y=d.top;y<d.bottom;y++){
++        auto off=(size_t(y)*screenW+d.left)*4;
++        std::memcpy(pixels+off,original.data()+off,size_t(d.right-d.left)*4);
++    }
++    if(effects)for(int y=fxPart.top;y<fxPart.bottom;y++)
++        std::memcpy(pixels+(size_t(y)*screenW+fxPart.left)*4,cached.data()+(size_t(y-by)*bw+(fxPart.left-bx))*4,size_t(fxPart.right-fxPart.left)*4);
++    int state=SaveDC(frozenDC);
++    IntersectClipRect(frozenDC,d.left,d.top,d.right,d.bottom);
++    for(const auto& m:marks){RECT reach=markReach(m),common{};if(IntersectRect(&common,&reach,&d))drawMark(frozenDC,m);}
++    RestoreDC(frozenDC,state);
++    RECT all{};UnionRect(&all,&rebuiltDirty,&d);rebuiltDirty=all;
++}
+ void undoMark(){
+     if(history.empty())return;
+     auto c=std::move(history.back());history.pop_back();
+diff -ru --strip-trailing-cr old/source/tools.inl new/source/tools.inl
+--- old/source/tools.inl	2026-12-12 21:03:49.881458063 +0000
++++ new/source/tools.inl	2026-12-12 21:03:49.884158474 +0000
+@@ -55,13 +55,20 @@
+     Box b{originX+box.x,originY+box.y,box.w,box.h};
+     RegSetKeyValueW(HKEY_CURRENT_USER,settingsKey,L"LastArea",REG_BINARY,&b,sizeof b);
+ }
+-void restoreArea(){
++// The last copied or saved area in overlay coordinates, if it still fits on the current screens.
++bool lastArea(Box& area){
+     Box b{};DWORD n=sizeof b;
+-    if(RegGetValueW(HKEY_CURRENT_USER,settingsKey,L"LastArea",RRF_RT_REG_BINARY,nullptr,&b,&n)||n!=sizeof b)return;
++    if(RegGetValueW(HKEY_CURRENT_USER,settingsKey,L"LastArea",RRF_RT_REG_BINARY,nullptr,&b,&n)||n!=sizeof b)return false;
+     auto x=int64_t(b.x)-originX,y=int64_t(b.y)-originY;
+-    if(x<0||y<0||b.w<=0||b.h<=0||x+b.w>screenW||y+b.h>screenH)return;
+-    box={int(x),int(y),b.w,b.h};anchor={box.x,box.y};cropEnd={box.x+box.w,box.y+box.h};
+-    monitorPoint={b.x+b.w/2,b.y+b.h/2};rebuild();
++    if(x<0||y<0||b.w<=0||b.h<=0||x+b.w>screenW||y+b.h>screenH)return false;
++    area={int(x),int(y),b.w,b.h};return true;
++}
++// Set when a capture starts: whether there is a last area to offer on the bar and in the menu.
++bool lastAreaKnown=false;
++bool restoreArea(){
++    Box b{};if(!lastArea(b))return false;
++    box=b;anchor={box.x,box.y};cropEnd={box.x+box.w,box.y+box.h};
++    monitorPoint={originX+b.x+b.w/2,originY+b.y+b.h/2};rebuild();return true;
+ }
+ constexpr int Effects::*fields[]={&Effects::bright,&Effects::contrast,&Effects::sat,&Effects::sharp,&Effects::smooth,&Effects::grain,&Effects::quality};
+ struct FxEdit {

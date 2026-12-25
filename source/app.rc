@@ -1,0 +1,54 @@
+#pragma code_page(65001)
+#include <windows.h>
+1 24 "Kadr.manifest"
+1 ICON "frame.ico"
+3 CURSOR "cross.cur"
+2 DIALOGEX 0,0,290,260
+STYLE DS_SETFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Кадр by Nik — настройки"
+FONT 9,"Segoe UI"
+BEGIN
+ LTEXT "Горячая клавиша", -1,10,12,105,12
+ CONTROL "",101,"msctls_hotkey32",WS_BORDER | WS_TABSTOP,120,10,159,15
+ LTEXT "Пропорции области",-1,10,36,105,12
+ COMBOBOX 102,120,33,159,85,CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL
+ LTEXT "После выделения",-1,10,58,105,12
+ COMBOBOX 103,120,55,159,60,CBS_DROPDOWNLIST | WS_TABSTOP
+ LTEXT "Формат файла",-1,10,80,105,12
+ COMBOBOX 104,120,77,159,65,CBS_DROPDOWNLIST | WS_TABSTOP
+ LTEXT "Папка для снимков",-1,10,102,105,12
+ PUSHBUTTON "Выбрать…",105,211,98,68,16
+ EDITTEXT 106,10,118,269,15,ES_READONLY | ES_AUTOHSCROLL
+ LTEXT "Имя снимка",-1,10,145,105,12
+ EDITTEXT 108,120,141,159,15,ES_AUTOHSCROLL
+ LTEXT "Пустое поле — дата и время",-1,120,159,159,12
+ AUTOCHECKBOX "Запускать при входе в Windows",107,10,178,268,16
+ AUTOCHECKBOX "Горячая клавиша сразу выделяет последнюю область",109,10,196,268,16
+ LTEXT "Другая область: потяните мышью вне выделения или нажмите D",-1,22,213,257,10
+ DEFPUSHBUTTON "Сохранить",IDOK,132,234,72,18
+ PUSHBUTTON "Отмена",IDCANCEL,210,234,69,18
+END
+1 VERSIONINFO
+FILEVERSION 1,0,0,0
+PRODUCTVERSION 1,0,0,0
+FILEOS 0x40004L
+FILETYPE 0x1L
+BEGIN
+ BLOCK "StringFileInfo"
+ BEGIN
+  BLOCK "041904B0"
+  BEGIN
+   VALUE "FileDescription", "Кадр by Nik"
+   VALUE "ProductName", "Кадр by Nik"
+   VALUE "FileVersion", "1.0.0.0"
+   VALUE "ProductVersion", "1.0.0.0"
+   VALUE "InternalName", "Kadr"
+   VALUE "OriginalFilename", "Kadr.exe"
+  END
+ END
+ BLOCK "VarFileInfo"
+ BEGIN
+  VALUE "Translation", 0x419, 1200
+ END
+END
+#include "dialogs.rc"
